@@ -395,8 +395,8 @@ async function cmd(env, db, msg) {
 /linkdevice SECTION P# ID\n/bulklink SECTION (then P# ID on each line)
 /updatedevice ID SECTION P#
 /removedevice ID
-/ignore ID
-/unignore ID
+/ignore ID|RJK|RG|CH [...]
+/unignore ID|RJK|RG|CH [...]
 /ignored
 /importdevices
 /mapmobile JSON (DEVICE_ID: [PHONE1, PHONE2])
@@ -632,27 +632,73 @@ Feed error: ${await setting(db, "last_feed_error", "none") || "none"}`);
     }
 
     if (c === "ignore" || c === "unignore") {
-      if (!ID(id)) {
-        await send(env, chat, "Provide a numeric device ID.");
+      const tokens = a.trim() ? a.trim().split(/[\s,]+/).filter(Boolean) : [];
+      if (!tokens.length) {
+        await send(env, chat,
+          "Format:\n/" + c + " DEVICE_ID\n/" + c + " RJK|RG|CH [SECTION...]");
         return;
       }
 
-      if (c === "ignore") {
-        await db.prepare(
-          "INSERT OR IGNORE INTO ignored_devices(device_id) VALUES(?)"
-        ).bind(id).run();
-      } else {
-        await db.prepare(
-          "DELETE FROM ignored_devices WHERE device_id=?"
-        ).bind(id).run();
+      const sections = [...new Set(tokens.filter(t => SEC(t)).map(t => t.toUpperCase()))];
+      const ids = [...new Set(tokens.filter(t => ID(t)))];
+      const invalid = tokens.filter(t => !SEC(t) && !ID(t));
+
+      if (invalid.length) {
+        await send(env, chat,
+          "Invalid input: " + invalid.join(", ") + "\nUse numeric device IDs or sections (RJK, RG, CH).");
+        return;
       }
 
-      await send(env, chat,
-        c === "ignore"
-          ? "Alerts ignored: " + id
-          : "Alerts resumed: " + id
-      );
+      const targetIds = new Set(ids);
+      const sectionCounts = {};
 
+      for (const sec of sections) {
+        const res = await db.prepare(
+          "SELECT device_id FROM devices WHERE active=1 AND section=?"
+        ).bind(sec).all();
+        sectionCounts[sec] = res.results.length;
+        for (const row of res.results) {
+          targetIds.add(S(row.device_id));
+        }
+      }
+
+      if (!targetIds.size) {
+        await send(env, chat, "No active devices found for " + sections.join(", ") + ".");
+        return;
+      }
+
+      const stmts = [];
+      for (const targetId of targetIds) {
+        if (c === "ignore") {
+          stmts.push(
+            db.prepare("INSERT OR IGNORE INTO ignored_devices(device_id) VALUES(?)").bind(targetId)
+          );
+        } else {
+          stmts.push(
+            db.prepare("DELETE FROM ignored_devices WHERE device_id=?").bind(targetId)
+          );
+        }
+      }
+
+      for (let i = 0; i < stmts.length; i += 100) {
+        await db.batch(stmts.slice(i, i + 100));
+      }
+
+      if (ids.length === 1 && !sections.length) {
+        await send(env, chat,
+          c === "ignore" ? "Alerts ignored: " + ids[0] : "Alerts resumed: " + ids[0]);
+        return;
+      }
+
+      const summary = [];
+      if (sections.length) {
+        summary.push("Sections: " + sections.map(s => s + " (" + sectionCounts[s] + ")").join(", "));
+      }
+      if (ids.length) {
+        summary.push("IDs: " + ids.join(", "));
+      }
+      summary.push("Total devices " + (c === "ignore" ? "ignored" : "resumed") + ": " + targetIds.size);
+      await send(env, chat, summary.join("\n"));
       return;
     }
 
