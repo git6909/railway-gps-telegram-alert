@@ -53,7 +53,7 @@ const J = (v, s = 200) =>
 
 const S = v => String(v ?? "").trim();
 const ID = v => /^\d{4,12}$/.test(S(v));
-const SEC = v => ["RJK", "RG", "CH"].includes(S(v).toUpperCase());
+const SEC = v => S(v).toUpperCase() === "RJK";
 const MASK = v => "******" + S(v).slice(-4);
 
 // GPS-ID keyed patrol beat boundaries copied from Patrolling Dashboard v2.1.0.
@@ -268,8 +268,6 @@ async function answerCallback(env, callbackId, text = "") {
 }
 async function showSectionPicker(env, chat) {
   await sendKeyboard(env, chat, "GPS Status - Select Section", [[
-    { text: "CH", callback_data: "gps:sec:CH" },
-    { text: "RG", callback_data: "gps:sec:RG" },
     { text: "RJK", callback_data: "gps:sec:RJK" }
   ]]);
 }
@@ -342,7 +340,7 @@ async function sendLessResults(env, db, chat, limit) {
   const expr = "CAST(REPLACE(REPLACE(TRIM(t.km_run),' km',''),',','.') AS REAL)";
   const result = await db.prepare(
     "SELECT d.device_id,d.section,d.patrol_no,t.km_run,t.history_km,t.end_time FROM devices d JOIN telemetry t ON t.device_id=d.device_id " +
-    "LEFT JOIN ignored_devices i ON i.device_id=d.device_id WHERE d.active=1 AND i.device_id IS NULL " +
+    "LEFT JOIN ignored_devices i ON i.device_id=d.device_id WHERE d.active=1 AND d.section='RJK' AND i.device_id IS NULL " +
     "AND t.km_run IS NOT NULL AND TRIM(t.km_run)<>'' AND " + expr + " < ? ORDER BY " + expr + ",d.section,d.patrol_no"
   ).bind(limit).all();
   if (!result.results.length) return send(env,chat,"No active device found with KM Run below "+limit.toFixed(2)+" km.");
@@ -391,12 +389,12 @@ async function cmd(env, db, msg) {
       await send(env, chat,
 `Railway GPS Controller
 
-/devices [RJK|RG|CH]
+/devices [RJK]
 /linkdevice SECTION P# ID\n/bulklink SECTION (then P# ID on each line)
 /updatedevice ID SECTION P#
 /removedevice ID
-/ignore ID|RJK|RG|CH [...]
-/unignore ID|RJK|RG|CH [...]
+/ignore ID|RJK [...]
+/unignore ID|RJK [...]
 /ignored
 /importdevices
 /mapmobile JSON (DEVICE_ID: [PHONE1, PHONE2])
@@ -404,7 +402,7 @@ async function cmd(env, db, msg) {
 /unmapmobile ID
 /status ID
 /deviceinfo ID
-/s RJK|RG|CH [P#|ID] (section, patrol or ID status)
+/s RJK [P#|ID] (section, patrol or ID status)
 /less (then send KM, e.g. 12.50)
 /monitor on|off
 /stale [MINUTES]
@@ -463,7 +461,7 @@ async function cmd(env, db, msg) {
 
     if (c === "health") {
       const n = await db.prepare(
-        "SELECT COUNT(*) n FROM devices WHERE active=1"
+        "SELECT COUNT(*) n FROM devices WHERE active=1 AND section='RJK'"
       ).first();
 
       await send(env, chat,
@@ -489,7 +487,7 @@ Feed error: ${await setting(db, "last_feed_error", "none") || "none"}`);
             "SELECT device_id,section,patrol_no FROM devices WHERE active=1 AND section=? ORDER BY patrol_no"
           ).bind(s).all()
         : await db.prepare(
-            "SELECT device_id,section,patrol_no FROM devices WHERE active=1 ORDER BY section,patrol_no"
+            "SELECT device_id,section,patrol_no FROM devices WHERE active=1 AND section='RJK' ORDER BY patrol_no"
           ).all();
 
       await send(env, chat,
@@ -635,7 +633,7 @@ Feed error: ${await setting(db, "last_feed_error", "none") || "none"}`);
       const tokens = a.trim() ? a.trim().split(/[\s,]+/).filter(Boolean) : [];
       if (!tokens.length) {
         await send(env, chat,
-          "Format:\n/" + c + " DEVICE_ID\n/" + c + " RJK|RG|CH [SECTION...]");
+          "Format:\n/" + c + " DEVICE_ID\n/" + c + " RJK");
         return;
       }
 
@@ -645,7 +643,7 @@ Feed error: ${await setting(db, "last_feed_error", "none") || "none"}`);
 
       if (invalid.length) {
         await send(env, chat,
-          "Invalid input: " + invalid.join(", ") + "\nUse numeric device IDs or sections (RJK, RG, CH).");
+          "Invalid input: " + invalid.join(", ") + "\nUse numeric device IDs or section RJK.");
         return;
       }
 
@@ -1064,7 +1062,7 @@ Phone 1: ${phone || "not mapped"}\nPhone 2: ${phone2 || "not mapped"}`;
         FROM telemetry t
         JOIN devices d ON d.device_id=t.device_id
         LEFT JOIN ignored_devices i ON i.device_id=t.device_id
-        WHERE d.active=1 AND i.device_id IS NULL
+        WHERE d.active=1 AND d.section='RJK' AND i.device_id IS NULL
         AND (t.end_ts IS NULL OR t.end_ts<=?)
         ORDER BY t.end_ts LIMIT 50
       `).bind(Date.now() - (Number(await setting(db, "stale_minutes", "30")) || 30) * 60000).all();
@@ -1111,6 +1109,11 @@ async function ingest(req, env, db) {
     return J({ ok: false, error: "rows must contain 1..500" }, 400);
   }
 
+  const activeRjk = await db.prepare(
+    "SELECT device_id FROM devices WHERE active=1 AND section='RJK'"
+  ).all();
+  const allowedRjkIds = new Set(activeRjk.results.map(r => String(r.device_id)));
+
   const q = [];
 
   for (const x of rows) {
@@ -1119,6 +1122,7 @@ async function ingest(req, env, db) {
     if (!ID(d)) {
       return J({ ok: false, error: "Invalid device_id" }, 400);
     }
+    if (!allowedRjkIds.has(d)) continue;
 
     let ts = Number(x.end_ts || 0);
 
@@ -1171,10 +1175,10 @@ async function ingest(req, env, db) {
     );
   }
 
-  await db.batch(q);
+  if (q.length) await db.batch(q);
   await set(db, "last_ingest", new Date().toISOString());
 
-  return J({ ok: true, received: rows.length });
+  return J({ ok: true, received: q.length });
 }
 
 
@@ -1439,7 +1443,7 @@ async function runRilappFeed(env) {
     await set(env.DB, "history_period", historyPeriodKey);
   }
   const configured = await env.DB.prepare(
-    "SELECT device_id FROM devices WHERE active=1"
+    "SELECT device_id FROM devices WHERE active=1 AND section='RJK'"
   ).all();
   if (!configured.results.length) return { skipped: true, reason: "no active devices configured" };
   const knownIds = new Set(configured.results.map(x => String(x.device_id)));
@@ -1599,8 +1603,8 @@ async function tick(env) {
     FROM devices d
     LEFT JOIN telemetry t ON t.device_id=d.device_id
     LEFT JOIN ignored_devices i ON i.device_id=d.device_id
-    WHERE d.active=1 AND i.device_id IS NULL
-    ORDER BY d.section,d.patrol_no
+    WHERE d.active=1 AND d.section='RJK' AND i.device_id IS NULL
+    ORDER BY d.patrol_no
   `).all();
 
   const staleDevices = snapshot.results.filter(x =>
@@ -1624,18 +1628,17 @@ async function tick(env) {
       "LEFT JOIN telemetry t ON t.device_id=d.device_id " +
       "LEFT JOIN ignored_devices i ON i.device_id=d.device_id " +
       "LEFT JOIN mobile_map m ON m.device_id=d.device_id " +
-      "WHERE d.active=1 AND i.device_id IS NULL " +
+      "WHERE d.active=1 AND d.section='RJK' AND i.device_id IS NULL " +
       "AND (t.end_ts IS NULL OR t.end_ts < ?) " +
       "AND (t.last_alert_at IS NULL OR t.last_alert_at <= ?) " +
-      "ORDER BY CASE d.section WHEN 'RJK' THEN 1 WHEN 'RG' THEN 2 " +
-      "WHEN 'CH' THEN 3 ELSE 4 END,d.patrol_no LIMIT 70"
+      "ORDER BY d.patrol_no LIMIT 70"
     ).bind(now - staleMs, now - REPEAT).all();
 
     if (old.results.length) {
       const staleLines = ["\u26a0\ufe0f GPS UPDATE OLDER THAN " + staleMinutes + " MINUTES"];
       const staleEntities = [];
 
-      for (const section of ["RJK", "RG", "CH"]) {
+      for (const section of ["RJK"]) {
         const items = old.results.filter(x => x.section === section);
         if (!items.length) continue;
         staleLines.push("", section);
@@ -1716,10 +1719,10 @@ async function tick(env) {
       JOIN devices d ON d.device_id=t.device_id
       LEFT JOIN ignored_devices i ON i.device_id=t.device_id
       LEFT JOIN mobile_map m ON m.device_id=t.device_id
-      WHERE d.active=1 AND i.device_id IS NULL
+      WHERE d.active=1 AND d.section='RJK' AND i.device_id IS NULL
       AND t.gps_on=0
       AND (t.last_night_alert_at IS NULL OR t.last_night_alert_at<=?)
-      ORDER BY d.section,d.patrol_no LIMIT 70
+      ORDER BY d.patrol_no LIMIT 70
     `).bind(now - REPEAT).all();
 
     if (off.results.length) {
@@ -1764,9 +1767,9 @@ async function tick(env) {
       FROM devices d
       LEFT JOIN telemetry t ON t.device_id=d.device_id
       LEFT JOIN ignored_devices i ON i.device_id=d.device_id
-      WHERE d.active=1 AND i.device_id IS NULL
+      WHERE d.active=1 AND d.section='RJK' AND i.device_id IS NULL
       AND t.gps_on=0
-      ORDER BY d.section,d.patrol_no
+      ORDER BY d.patrol_no
     `).all();
 
     const ok = await send(env, chat,
@@ -1809,7 +1812,7 @@ export default {
         await init(env.DB);
 
         const n = await env.DB.prepare(
-          "SELECT COUNT(*) n FROM devices WHERE active=1"
+          "SELECT COUNT(*) n FROM devices WHERE active=1 AND section='RJK'"
         ).first();
 
         return J({
