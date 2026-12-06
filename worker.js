@@ -1,4 +1,7 @@
 const REPEAT = 0;
+const STATIONARY_MINUTES = 30;
+const STATIONARY_RADIUS_METERS = 200;
+const STATIONARY_REPEAT_MS = 30 * 60000;
 
 const SQL = [
   `CREATE TABLE IF NOT EXISTS devices (
@@ -33,7 +36,11 @@ const SQL = [
     payload TEXT,
     received_at TEXT DEFAULT CURRENT_TIMESTAMP,
     last_alert_at INTEGER,
-    last_night_alert_at INTEGER
+    last_night_alert_at INTEGER,
+    stationary_anchor_km REAL,
+    stationary_anchor_address TEXT,
+    stationary_since_ts INTEGER,
+    last_stationary_alert_at INTEGER
   )`,
   `CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -157,7 +164,14 @@ async function init(db) {
   } catch (e) {
     if (!String(e).toLowerCase().includes("duplicate column")) throw e;
   }
-  for (const [column, definition] of [["history_km", "REAL"], ["history_checked_at", "TEXT"]]) {
+  for (const [column, definition] of [
+    ["history_km", "REAL"],
+    ["history_checked_at", "TEXT"],
+    ["stationary_anchor_km", "REAL"],
+    ["stationary_anchor_address", "TEXT"],
+    ["stationary_since_ts", "INTEGER"],
+    ["last_stationary_alert_at", "INTEGER"]
+  ]) {
     try {
       await db.prepare("ALTER TABLE telemetry ADD COLUMN " + column + " " + definition).run();
     } catch (e) {
@@ -1357,7 +1371,7 @@ function rilParseHistoryDistance(html) {
 }
 
 async function rilRefreshHistoryDistances(db, latest, period, jar) {
-  const rows = await db.prepare("SELECT device_id,history_checked_at FROM telemetry").all();
+  const rows = await db.prepare("SELECT t.device_id,t.history_checked_at FROM telemetry t JOIN devices d ON d.device_id=t.device_id WHERE d.active=1 AND d.section='RJK'").all();
   const checkedAt = new Map(rows.results.map(x => [
     String(x.device_id), Date.parse(String(x.history_checked_at || "")) || 0
   ]));
@@ -1439,7 +1453,7 @@ async function runRilappFeed(env) {
   const historyPeriodKey = period.startDate + "|23:00|" + period.endDate;
   const previousHistoryPeriod = await setting(env.DB, "history_period", "");
   if (previousHistoryPeriod !== historyPeriodKey) {
-    await env.DB.prepare("UPDATE telemetry SET history_km=NULL,history_checked_at=NULL").run();
+    await env.DB.prepare("UPDATE telemetry SET history_km=NULL,history_checked_at=NULL,stationary_anchor_km=NULL,stationary_anchor_address=NULL,stationary_since_ts=NULL,last_stationary_alert_at=NULL").run();
     await set(env.DB, "history_period", historyPeriodKey);
   }
   const configured = await env.DB.prepare(
@@ -1573,6 +1587,48 @@ async function runRilappFeed(env) {
   );
   await env.DB.batch(statements);
   const historyStats = await rilRefreshHistoryDistances(env.DB, latest, period, jar);
+  // Update ±200m stationary anchor tracking for active RJK devices
+  const existingAnchors = await env.DB.prepare(
+    "SELECT t.device_id,t.km_run,t.history_km,t.end_ts,t.end_address," +
+    "t.stationary_anchor_km,t.stationary_anchor_address,t.stationary_since_ts " +
+    "FROM telemetry t JOIN devices d ON d.device_id=t.device_id " +
+    "WHERE d.active=1 AND d.section='RJK'"
+  ).all();
+  const anchorUpdates = [];
+  for (const row of existingAnchors.results) {
+    const id = String(row.device_id);
+    if (!latest.has(id)) continue;
+    const item = latest.get(id);
+    const currentKm = (row.history_km !== null && row.history_km !== undefined && Number.isFinite(Number(row.history_km)))
+      ? Number(row.history_km)
+      : parseKmValue(item.km_run ?? row.km_run);
+    const currentAddr = S(item.end_address || row.end_address);
+    const currentTs = Number(item.end_ts || row.end_ts || Date.now());
+    const anchorKm = row.stationary_anchor_km === null || row.stationary_anchor_km === undefined
+      ? null
+      : Number(row.stationary_anchor_km);
+    const anchorAddr = S(row.stationary_anchor_address);
+    const hasAnchor = row.stationary_since_ts !== null && row.stationary_since_ts !== undefined;
+
+    let moved = false;
+    if (!hasAnchor) {
+      moved = true;
+    } else if (currentKm !== null && anchorKm !== null) {
+      const diffM = kmDifferenceMeters(currentKm, anchorKm);
+      if (diffM !== null && diffM > STATIONARY_RADIUS_METERS) moved = true;
+    } else if (currentAddr && anchorAddr && currentAddr.toUpperCase() !== anchorAddr.toUpperCase()) {
+      moved = true;
+    }
+
+    if (moved) {
+      anchorUpdates.push(
+        env.DB.prepare(
+          "UPDATE telemetry SET stationary_anchor_km=?,stationary_anchor_address=?,stationary_since_ts=?,last_stationary_alert_at=NULL WHERE device_id=?"
+        ).bind(currentKm, currentAddr || null, currentTs, id)
+      );
+    }
+  }
+  if (anchorUpdates.length) await env.DB.batch(anchorUpdates);
   await set(env.DB, "last_history_checked", String(historyStats.checked));
   await set(env.DB, "last_history_discrepancies", String(historyStats.discrepancies));
   await set(env.DB, "last_history_failed", String(historyStats.failed));
@@ -1583,6 +1639,7 @@ async function runRilappFeed(env) {
 }
 
 async function tick(env) {
+  if (!rilNightPeriod().active) return;
   if (!env.DB) throw Error("DB binding missing");
 
   await init(env.DB);
@@ -1759,6 +1816,78 @@ async function tick(env) {
     }
   }
 
+  // Stationary / stable location warning (>30 min within ±200m while GPS is still updating)
+  {
+    const stationaryMs = STATIONARY_MINUTES * 60000;
+    const stable = await env.DB.prepare(
+      "SELECT d.device_id,d.section,d.patrol_no," +
+      "t.end_time,t.end_ts,t.km_run,t.history_km,t.end_address," +
+      "t.stationary_anchor_km,t.stationary_since_ts,t.last_stationary_alert_at," +
+      "m.mobile,m.mobile2,m.person_name " +
+      "FROM devices d " +
+      "JOIN telemetry t ON t.device_id=d.device_id " +
+      "LEFT JOIN ignored_devices i ON i.device_id=d.device_id " +
+      "LEFT JOIN mobile_map m ON m.device_id=d.device_id " +
+      "WHERE d.active=1 AND d.section='RJK' AND i.device_id IS NULL " +
+      "AND t.end_ts IS NOT NULL AND t.end_ts >= ? " +
+      "AND t.stationary_since_ts IS NOT NULL AND t.stationary_since_ts <= ? " +
+      "AND (t.last_stationary_alert_at IS NULL OR t.last_stationary_alert_at <= ?) " +
+      "ORDER BY d.patrol_no LIMIT 70"
+    ).bind(now - staleMs, now - stationaryMs, now - STATIONARY_REPEAT_MS).all();
+
+    if (stable.results.length) {
+      const stableLines = [
+        "⚠️ DEVICE STABLE / EK HI JAGAH PAR RUKI HUI HAI (" + STATIONARY_MINUTES + "+ MIN, ±" + STATIONARY_RADIUS_METERS + "m)",
+        "",
+        "RJK"
+      ];
+      const stableEntities = [];
+      for (const x of stable.results) {
+        const phone = formatDialableMobile(x.mobile);
+        const phone2 = formatDialableMobile(x.mobile2);
+        const stayMin = Math.floor((now - Number(x.stationary_since_ts)) / 60000);
+        const curKm = (x.history_km !== null && x.history_km !== undefined && Number.isFinite(Number(x.history_km)))
+          ? Number(x.history_km)
+          : parseKmValue(x.km_run);
+        const movedM = (curKm !== null && x.stationary_anchor_km !== null && x.stationary_anchor_km !== undefined)
+          ? kmDifferenceMeters(curKm, Number(x.stationary_anchor_km))
+          : null;
+        const details = [
+          "⚠️ " + x.patrol_no + " | GPS ID: " + x.device_id,
+          "Name: " + (x.person_name || "Not mapped"),
+          "Stable Duration: " + stayMin + " minutes" + (movedM !== null ? " (movement: " + movedM + "m)" : ""),
+          "Last Update: " + (x.end_time || "-"),
+          "KM Run: " + formatKmRun(x.km_run, x.history_km),
+          "Address: " + (x.end_address || "-"),
+          "Call 1: " + (phone || "Not mapped"),
+          "Call 2: " + (phone2 || "Not mapped")
+        ];
+        for (const line of details) {
+          const prefix = line.startsWith("Call 1: ") ? "Call 1: " :
+            line.startsWith("Call 2: ") ? "Call 2: " : "";
+          const value = prefix ? line.slice(prefix.length) : "";
+          if (prefix && value.startsWith("+")) {
+            stableEntities.push({
+              type: "phone_number",
+              offset: stableLines.join("\n").length + 1 + prefix.length,
+              length: value.length
+            });
+          }
+          stableLines.push(line);
+        }
+        stableLines.push("");
+      }
+      const ok = await send(env, chat, stableLines.join("\n").trim(), stableEntities);
+      if (ok) {
+        await env.DB.batch(stable.results.map(x =>
+          env.DB.prepare(
+            "UPDATE telemetry SET last_stationary_alert_at=? WHERE device_id=?"
+          ).bind(now, x.device_id)
+        ));
+      }
+    }
+  }
+
   if (hh === 23 && mm >= 25 && mm < 30 &&
       await setting(env.DB, "night_report_date", "") !== today) {
 
@@ -1905,6 +2034,7 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    if (!rilNightPeriod().active) return;
     ctx.waitUntil((async () => {
       try {
         const result = await runRilappFeed(env);
