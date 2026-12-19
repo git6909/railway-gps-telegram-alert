@@ -1,0 +1,40 @@
+const fs=require("fs"),vm=require("vm"),assert=require("node:assert/strict");
+const src=fs.readFileSync(require("path").join(__dirname,"../worker.js"),"utf8").split("export default")[0];
+const c=vm.createContext({console,Intl,Date,URL,URLSearchParams,Headers,Map,Set});
+vm.runInContext(src+"\nglobalThis.api={stationaryLocation,stationaryAnchor,tick};",c);
+const {stationaryLocation:loc,stationaryAnchor:anchor}=c.api;
+const now=Date.parse("2026-12-19T23:00:00Z"),minute=60000,stale=30*minute;
+assert.equal(loc("Km 24/4").km,24.4);
+assert.equal(loc("OHEHECTOMETERPOST32/2/MB-CH").km,32.2);
+assert.equal(loc("LC36").km,null);
+const row={end_ts:now-2*minute,stationary_anchor_address:"KM24/4",stationary_anchor_km:24.4,stationary_since_ts:now-88*minute};
+for(const km_run of ["10.6","12.9"])assert.equal(anchor(row,{end_ts:now,end_address:"Km 24/4",km_run},now,stale),null);
+assert.equal(anchor(row,{end_ts:now,end_address:"Km 24/6"},now,stale),null);
+assert.equal(anchor(row,{end_ts:now,end_address:"Km 24/7"},now,stale).since,now);
+assert.equal(anchor({...row,stationary_anchor_km:null},{end_ts:now,end_address:"Km 24/4"},now,stale).since,row.stationary_since_ts);
+assert.equal(anchor({...row,stationary_anchor_km:null},{end_ts:now,end_address:"Km 24/4"},now,stale).reset,false);
+assert.equal(anchor({}, {end_ts:now,end_address:"LC36"},now,stale).since,now);
+assert.equal(anchor(row,{end_ts:now-31*minute,end_address:"Km 24/4"},now,stale),null);
+assert.equal(anchor(row,{end_ts:now,end_address:""},now,stale),null);
+assert.equal(anchor({...row,end_ts:now-40*minute},{end_ts:now,end_address:"Km 24/4"},now,stale).since,now);
+assert.equal(anchor({...row,stationary_anchor_address:"LC36",stationary_anchor_km:null},{end_ts:now,end_address:"LC36"},now,stale),null);
+assert.equal(anchor({...row,stationary_anchor_address:"LC36",stationary_anchor_km:null},{end_ts:now,end_address:"LC4"},now,stale).reset,true);
+c.now=now;c.messages=[];c.marked=[];
+c.candidates=Array.from({length:11},(_,i)=>({device_id:String(88000+i),section:"RJK",patrol_no:"P"+(i+1),end_ts:now,end_time:"04:30",end_address:"Km 24/4",km_run:"10.6",history_km:10.64,stationary_anchor_km:24.4,stationary_since_ts:now-88*minute,last_stationary_alert_at:null}));
+c.candidates.push({...c.candidates[0],device_id:"under60",stationary_since_ts:now-59*minute},{...c.candidates[0],device_id:"stale",end_ts:now-31*minute},{...c.candidates[0],device_id:"repeat",last_stationary_alert_at:now-5*minute});
+vm.runInContext('Date=class extends Date{constructor(...a){super(...(a.length?a:[now]));}static now(){return now;}}; init=async()=>{}; setting=async(db,k,d)=>k==="monitor"?"on":d; send=async(env,chat,text)=>{messages.push(text);return !text.includes("GPS ID: 88005");};',c);
+c.db={prepare(sql){return {args:[],bind(...a){this.args=a;return this;},async all(){
+if(sql.includes("SELECT d.device_id,d.section,d.patrol_no,t.end_time")&&!sql.includes("stationary_anchor_km"))return {results:[]};
+if(sql.includes("t.stationary_anchor_km")){const [fresh,since,repeat]=this.args;return {results:c.candidates.filter(x=>x.end_ts>=fresh&&x.stationary_since_ts<=since&&(x.last_stationary_alert_at===null||x.last_stationary_alert_at<=repeat))};}
+return {results:[]};
+},async run(){if(sql.includes("last_stationary_alert_at=?"))c.marked.push(this.args[1]);}}}};
+(async()=>{
+await c.api.tick({DB:c.db,TELEGRAM_BOT_TOKEN:"test",TELEGRAM_ADMIN_ID:"admin"});
+const warnings=c.messages.filter(m=>m.startsWith("⚠️ DEVICE STABLE"));
+assert.equal(warnings.length,11);
+assert.ok(warnings.every(m=>m.length<4096));
+assert.equal(new Set(warnings.map(m=>m.match(/GPS ID: (\d+)/)[1])).size,11);
+assert.equal(c.marked.length,10);assert.ok(!c.marked.includes("88005"));
+assert.ok(!c.messages.some(m=>m.includes("ALL IS WELL")));
+console.log("PASS: location tracking, migration retains timer, 200m boundary, GPS gap handling, 60-minute filter, 11-device alerts and failed-send retry");
+})().catch(e=>{console.error(e);process.exitCode=1;});

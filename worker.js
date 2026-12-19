@@ -131,6 +131,37 @@ function kmDifferenceMeters(firstKm, secondKm) {
   if (first === null || second === null) return null;
   return Math.abs(Math.round(first * 1000) - Math.round(second * 1000));
 }
+// Track the reported location, not the trip odometer which includes GPS drift.
+function stationaryLocation(address) {
+  const text = String(address || "").trim()
+    .toUpperCase().replace(/\s+/g, "");
+  if (!text || /^(?:-|N\/A|UNKNOWN|NULL)$/.test(text)) return { key: "", km: null };
+  const m = text.match(/(?:^|[^0-9])(\d{1,4})\/(\d{1,3})(?!\d)/);
+  let km = null;
+  if (m && (m[2].length === 1 || m[2].length === 3)) {
+    km = Number(m[1]) + Number(m[2]) * (m[2].length === 1 ? 100 : 1) / 1000;
+  }
+  return { key: text, km };
+}
+function stationaryAnchor(row, item, now, staleMs) {
+  const ts = Number(item.end_ts);
+  if (!Number.isFinite(ts) || ts < now - staleMs || ts > now + 60000) return null;
+  const loc = stationaryLocation(item.end_address);
+  if (!loc.key) return null;
+  const old = stationaryLocation(row.stationary_anchor_address);
+  const hasAnchor = Number(row.stationary_since_ts) > 0;
+  const gap = Number(row.end_ts) > 0 && ts - Number(row.end_ts) > staleMs;
+  const moved = !hasAnchor || gap || !old.key ||
+    (loc.km !== null && old.km !== null
+      ? kmDifferenceMeters(loc.km, old.km) > STATIONARY_RADIUS_METERS
+      : loc.key !== old.key);
+  // Preserve the original anchor while movement stays within its radius.
+  if (!moved && row.stationary_anchor_km === old.km) return null;
+  return { km: moved ? loc.km : old.km,
+    address: moved ? loc.key : row.stationary_anchor_address,
+    since: moved ? ts : Number(row.stationary_since_ts), reset: moved };
+}
+
 function formatKmRun(kmRun, historyKm) {
   const reportKm = parseKmValue(kmRun);
   if (reportKm === null) return S(kmRun) || "-";
@@ -1586,6 +1617,14 @@ async function runRilappFeed(env) {
   }
 
 
+  // Old anchors already contain addresses and times; clear only the odometer field.
+  if (await setting(env.DB, "stationary_location_version", "") !== "2") {
+    await env.DB.prepare("UPDATE telemetry SET stationary_anchor_km=NULL").run();
+    await set(env.DB, "stationary_location_version", "2");
+  }
+  // Read before overwriting telemetry so observation gaps can reset the timer.
+  const previous = await env.DB.prepare("SELECT device_id,end_ts,stationary_anchor_km,stationary_anchor_address,stationary_since_ts FROM telemetry").all();
+  const previousById = new Map(previous.results.map(row => [String(row.device_id), row]));
   const sql = "INSERT INTO telemetry(device_id,end_time,end_ts,km_run,end_address,start_time,payload,received_at) " +
     "VALUES(?,?,?,?,?,?,?,CURRENT_TIMESTAMP) " +
     "ON CONFLICT(device_id) DO UPDATE SET " +
@@ -1605,46 +1644,17 @@ async function runRilappFeed(env) {
   );
   await env.DB.batch(statements);
   const historyStats = await rilRefreshHistoryDistances(env.DB, latest, period, jar);
-  // Update ±200m stationary anchor tracking for active RJK devices
-  const existingAnchors = await env.DB.prepare(
-    "SELECT t.device_id,t.km_run,t.history_km,t.end_ts,t.end_address," +
-    "t.stationary_anchor_km,t.stationary_anchor_address,t.stationary_since_ts " +
-    "FROM telemetry t JOIN devices d ON d.device_id=t.device_id " +
-    "WHERE d.active=1 AND d.section='RJK'"
-  ).all();
   const anchorUpdates = [];
-  for (const row of existingAnchors.results) {
-    const id = String(row.device_id);
-    if (!latest.has(id)) continue;
-    const item = latest.get(id);
-    const currentKm = (row.history_km !== null && row.history_km !== undefined && Number.isFinite(Number(row.history_km)))
-      ? Number(row.history_km)
-      : parseKmValue(item.km_run ?? row.km_run);
-    const currentAddr = S(item.end_address || row.end_address);
-    const currentTs = Number(item.end_ts || row.end_ts || Date.now());
-    const anchorKm = row.stationary_anchor_km === null || row.stationary_anchor_km === undefined
-      ? null
-      : Number(row.stationary_anchor_km);
-    const anchorAddr = S(row.stationary_anchor_address);
-    const hasAnchor = row.stationary_since_ts !== null && row.stationary_since_ts !== undefined;
-
-    let moved = false;
-    if (!hasAnchor) {
-      moved = true;
-    } else if (currentKm !== null && anchorKm !== null) {
-      const diffM = kmDifferenceMeters(currentKm, anchorKm);
-      if (diffM !== null && diffM > STATIONARY_RADIUS_METERS) moved = true;
-    } else if (currentAddr && anchorAddr && currentAddr.toUpperCase() !== anchorAddr.toUpperCase()) {
-      moved = true;
-    }
-
-    if (moved) {
-      anchorUpdates.push(
-        env.DB.prepare(
-          "UPDATE telemetry SET stationary_anchor_km=?,stationary_anchor_address=?,stationary_since_ts=?,last_stationary_alert_at=NULL WHERE device_id=?"
-        ).bind(currentKm, currentAddr || null, currentTs, id)
-      );
-    }
+  const anchorNow = Date.now();
+  const anchorStaleMs = (Number(await setting(env.DB, "stale_minutes", "30")) || 30) * 60000;
+  for (const item of latest.values()) {
+    const row = previousById.get(String(item.device_id)) || {};
+    const anchor = stationaryAnchor(row, item, anchorNow, anchorStaleMs);
+    if (!anchor) continue;
+    anchorUpdates.push(env.DB.prepare(
+      "UPDATE telemetry SET stationary_anchor_km=?,stationary_anchor_address=?,stationary_since_ts=?," +
+      "last_stationary_alert_at=CASE WHEN ? THEN NULL ELSE last_stationary_alert_at END WHERE device_id=?"
+    ).bind(anchor.km, anchor.address, anchor.since, anchor.reset ? 1 : 0, item.device_id));
   }
   if (anchorUpdates.length) await env.DB.batch(anchorUpdates);
   await set(env.DB, "last_history_checked", String(historyStats.checked));
@@ -1688,7 +1698,7 @@ async function tick(env) {
 
   if (snapshot.results.length > 0 && staleDevices.length === 0) {
     await send(env, chat,
-      "\u2705 ALL IS WELL\n" +
+      "\u2705 GPS UPDATES RECEIVED\n" +
       "All " + snapshot.results.length +
       " active devices updated within the last " + staleMinutes + " minutes."
     );
@@ -1854,55 +1864,29 @@ async function tick(env) {
       "ORDER BY d.patrol_no LIMIT 70"
     ).bind(now - staleMs, now - stationaryMs, now - STATIONARY_REPEAT_MS).all();
 
-    if (stable.results.length) {
-      const stableLines = [
-        "⚠️ DEVICE STABLE / EK HI JAGAH PAR RUKI HUI HAI (" + stationaryMinutes + "+ MIN, ±" + STATIONARY_RADIUS_METERS + "m)",
-        "",
-        "RJK"
+    // One message per device keeps multi-device warnings below Telegram's text limit.
+    for (const x of stable.results) {
+      const stayMin = Math.floor((now - Number(x.stationary_since_ts)) / 60000);
+      const current = stationaryLocation(x.end_address);
+      const movedM = current.km !== null && x.stationary_anchor_km !== null
+        ? kmDifferenceMeters(current.km, x.stationary_anchor_km) : null;
+      const details = [
+        "⚠️ DEVICE STABLE / EK HI JAGAH PAR RUKI HUI HAI (" + stationaryMinutes + "+ MIN)",
+        x.section + " " + x.patrol_no + " | GPS ID: " + x.device_id,
+        "Name: " + (x.person_name || "Not mapped"),
+        "Stable Duration: " + stayMin + " minutes",
+        movedM !== null ? "Location shift: " + movedM + "m (radius ±" + STATIONARY_RADIUS_METERS + "m)" : "Location: same reported landmark",
+        "Last Update: " + (x.end_time || "-"),
+        "KM Run: " + formatKmRun(x.km_run, x.history_km),
+        "Address: " + String(x.end_address || "-").slice(0, 600),
+        "Call 1: " + (formatDialableMobile(x.mobile) || "Not mapped"),
+        "Call 2: " + (formatDialableMobile(x.mobile2) || "Not mapped")
       ];
-      const stableEntities = [];
-      for (const x of stable.results) {
-        const phone = formatDialableMobile(x.mobile);
-        const phone2 = formatDialableMobile(x.mobile2);
-        const stayMin = Math.floor((now - Number(x.stationary_since_ts)) / 60000);
-        const curKm = (x.history_km !== null && x.history_km !== undefined && Number.isFinite(Number(x.history_km)))
-          ? Number(x.history_km)
-          : parseKmValue(x.km_run);
-        const movedM = (curKm !== null && x.stationary_anchor_km !== null && x.stationary_anchor_km !== undefined)
-          ? kmDifferenceMeters(curKm, Number(x.stationary_anchor_km))
-          : null;
-        const details = [
-          "⚠️ " + x.patrol_no + " | GPS ID: " + x.device_id,
-          "Name: " + (x.person_name || "Not mapped"),
-          "Stable Duration: " + stayMin + " minutes" + (movedM !== null ? " (movement: " + movedM + "m)" : ""),
-          "Last Update: " + (x.end_time || "-"),
-          "KM Run: " + formatKmRun(x.km_run, x.history_km),
-          "Address: " + (x.end_address || "-"),
-          "Call 1: " + (phone || "Not mapped"),
-          "Call 2: " + (phone2 || "Not mapped")
-        ];
-        for (const line of details) {
-          const prefix = line.startsWith("Call 1: ") ? "Call 1: " :
-            line.startsWith("Call 2: ") ? "Call 2: " : "";
-          const value = prefix ? line.slice(prefix.length) : "";
-          if (prefix && value.startsWith("+")) {
-            stableEntities.push({
-              type: "phone_number",
-              offset: stableLines.join("\n").length + 1 + prefix.length,
-              length: value.length
-            });
-          }
-          stableLines.push(line);
-        }
-        stableLines.push("");
-      }
-      const ok = await send(env, chat, stableLines.join("\n").trim(), stableEntities);
+      const ok = await send(env, chat, details.join("\n"));
       if (ok) {
-        await env.DB.batch(stable.results.map(x =>
-          env.DB.prepare(
-            "UPDATE telemetry SET last_stationary_alert_at=? WHERE device_id=?"
-          ).bind(now, x.device_id)
-        ));
+        await env.DB.prepare(
+          "UPDATE telemetry SET last_stationary_alert_at=? WHERE device_id=?"
+        ).bind(now, x.device_id).run();
       }
     }
   }
