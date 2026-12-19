@@ -256,6 +256,7 @@ async function setTelegramMenu(env, chat) {
     {command:"less",description:"Find devices below KM Run"},
     {command:"devices",description:"List active GPS devices"},
     {command:"status",description:"Show a device status"},
+    {command:"stationary",description:"Set same-position alert minutes"},
     {command:"sync",description:"Refresh RILAPP GPS data"},
     {command:"help",description:"Show all commands"}
   ];
@@ -420,6 +421,7 @@ async function cmd(env, db, msg) {
 /less (then send KM, e.g. 12.50)
 /monitor on|off
 /stale [MINUTES]
+/stationary [MINUTES]
 /pending
 /health
 /sync (manual RILAPP refresh)`);
@@ -741,6 +743,22 @@ Feed error: ${await setting(db, "last_feed_error", "none") || "none"}`);
       }
       await set(db, "stale_minutes", minutes);
       await send(env, chat, "Device update threshold set to " + minutes + " minutes.");
+      return;
+    }
+
+    if (c === "stationary") {
+      const current = Number(await setting(db, "stationary_minutes", String(STATIONARY_MINUTES))) || STATIONARY_MINUTES;
+      if (!p.length) {
+        await send(env, chat, "Same-position alert threshold: " + current + " minutes (within ±" + STATIONARY_RADIUS_METERS + "m).\nSet with /stationary 60 (1-1440 minutes).");
+        return;
+      }
+      const minutes = Number(p[0]);
+      if (p.length !== 1 || !Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+        await send(env, chat, "Use /stationary MINUTES (1-1440).");
+        return;
+      }
+      await set(db, "stationary_minutes", minutes);
+      await send(env, chat, "Same-position alert threshold set to " + minutes + " minutes.");
       return;
     }
 
@@ -1816,9 +1834,10 @@ async function tick(env) {
     }
   }
 
-  // Stationary / stable location warning (>30 min within ±200m while GPS is still updating)
+  // Stationary / stable location warning within ±200m while GPS is still updating
   {
-    const stationaryMs = STATIONARY_MINUTES * 60000;
+    const stationaryMinutes = Number(await setting(env.DB, "stationary_minutes", String(STATIONARY_MINUTES))) || STATIONARY_MINUTES;
+    const stationaryMs = stationaryMinutes * 60000;
     const stable = await env.DB.prepare(
       "SELECT d.device_id,d.section,d.patrol_no," +
       "t.end_time,t.end_ts,t.km_run,t.history_km,t.end_address," +
@@ -1837,7 +1856,7 @@ async function tick(env) {
 
     if (stable.results.length) {
       const stableLines = [
-        "⚠️ DEVICE STABLE / EK HI JAGAH PAR RUKI HUI HAI (" + STATIONARY_MINUTES + "+ MIN, ±" + STATIONARY_RADIUS_METERS + "m)",
+        "⚠️ DEVICE STABLE / EK HI JAGAH PAR RUKI HUI HAI (" + stationaryMinutes + "+ MIN, ±" + STATIONARY_RADIUS_METERS + "m)",
         "",
         "RJK"
       ];
